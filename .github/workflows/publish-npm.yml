@@ -1,0 +1,150 @@
+name: publish-npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.32.0)'
+        required: true
+        type: string
+
+concurrency:
+  group: publish-npm-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    # Skip drafts/prereleases on release events; workflow_dispatch runs explicitly for the requested tag.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/onnxruntime-notelemetry
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: setup node 24 (npm >= 11.5.1)
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          # Omit registry-url so setup-node does not write `_authToken=${NODE_AUTH_TOKEN}`
+          # into .npmrc (which breaks unauthenticated `npm view` and OIDC fallback).
+
+      - name: verify npm cli supports trusted publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_ver=$(npm --version)
+          echo "node $(node --version), npm ${npm_ver}"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            if (!(maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1))))) {
+              console.error(`npm >= 11.5.1 required for OIDC Trusted Publishing, got ${process.argv[1]}`);
+              process.exit(1);
+            }
+          ' "$npm_ver"
+
+      - name: download and verify release tarballs
+        id: download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "invalid release tag: $TAG" >&2; exit 1; }
+          ver="${TAG#v}"
+          common_tgz="onnxruntime-notelemetry-common-${ver}.tgz"
+          node_tgz="onnxruntime-notelemetry-node-${ver}.tgz"
+
+          rm -rf dist
+          mkdir -p dist
+          gh release download "$TAG" \
+            --repo "$REPO" \
+            --dir dist \
+            --pattern SHA256SUMS.txt \
+            --pattern "$common_tgz" \
+            --pattern "$node_tgz"
+
+          # Verify SHA-256 of both tarballs against the release's SHA256SUMS.txt.
+          (
+            cd dist
+            awk -v a="$common_tgz" -v b="$node_tgz" \
+              '{ f = $2; sub(/^\*/, "", f); if (f == a || f == b) print }' \
+              SHA256SUMS.txt > check.sha256
+            [ "$(wc -l < check.sha256)" -eq 2 ] \
+              || { echo "expected 2 tarball entries in SHA256SUMS.txt" >&2; cat check.sha256 >&2; exit 1; }
+            sha256sum -c check.sha256
+          )
+
+          # Verify package.json metadata inside each tarball before publishing.
+          python3 - "dist/$common_tgz" "dist/$node_tgz" "$ver" "$REPO" <<'PY'
+          import json, sys, tarfile
+
+          common_tgz, node_tgz, ver, repo = sys.argv[1:]
+          expected_url = f"git+https://github.com/{repo}.git"
+          forbidden_scripts = {"preinstall", "install", "postinstall", "prepare"}
+
+          def read_pkg(tgz_path: str) -> dict:
+              with tarfile.open(tgz_path, "r:gz") as tf:
+                  member = tf.getmember("package/package.json")
+                  return json.loads(tf.extractfile(member).read().decode("utf-8"))
+
+          for expected_name, tgz in (
+              ("onnxruntime-common-notelemetry", common_tgz),
+              ("onnxruntime-notelemetry", node_tgz),
+          ):
+              pkg = read_pkg(tgz)
+              if pkg.get("name") != expected_name:
+                  sys.exit(f"{tgz}: expected name {expected_name!r}, got {pkg.get('name')!r}")
+              if pkg.get("version") != ver:
+                  sys.exit(f"{tgz}: expected version {ver!r}, got {pkg.get('version')!r}")
+              repo_url = (pkg.get("repository") or {}).get("url")
+              if repo_url != expected_url:
+                  sys.exit(f"{tgz}: repository.url must be {expected_url!r} for npm provenance, got {repo_url!r}")
+              bad_scripts = forbidden_scripts & set((pkg.get("scripts") or {}).keys())
+              if bad_scripts:
+                  sys.exit(f"{tgz}: unexpected lifecycle scripts: {sorted(bad_scripts)}")
+              if expected_name == "onnxruntime-notelemetry":
+                  expected_deps = {"onnxruntime-common": f"npm:onnxruntime-common-notelemetry@{ver}"}
+                  if pkg.get("dependencies") != expected_deps:
+                      sys.exit(f"{tgz}: unexpected dependencies {pkg.get('dependencies')!r}")
+              print(f"verified {tgz}: {pkg['name']}@{pkg['version']} ({repo_url})")
+          PY
+
+          printf 'ver=%s\ncommon_tgz=%s\nnode_tgz=%s\n' "$ver" "$common_tgz" "$node_tgz" >> "$GITHUB_OUTPUT"
+
+      - name: publish to npm via trusted publishing (oidc)
+        shell: bash
+        env:
+          VER: ${{ steps.download.outputs.ver }}
+          COMMON_TGZ: ${{ steps.download.outputs.common_tgz }}
+          NODE_TGZ: ${{ steps.download.outputs.node_tgz }}
+        run: |
+          set -euo pipefail
+          # Ensure no stale token env vars interfere with npm's OIDC token exchange.
+          unset NPM_TOKEN NODE_AUTH_TOKEN npm_config__authToken
+
+          # Publish onnxruntime-common-notelemetry first since onnxruntime-notelemetry aliases it.
+          for entry in \
+            "onnxruntime-common-notelemetry:${COMMON_TGZ}" \
+            "onnxruntime-notelemetry:${NODE_TGZ}"; do
+            pkg="${entry%%:*}"
+            tgz="${entry#*:}"
+            published=$(npm view "${pkg}@${VER}" version 2>/dev/null || true)
+            if [ "$published" = "$VER" ]; then
+              echo "${pkg}@${VER} already published on npm; skipping"
+            else
+              npm publish "./dist/${tgz}" --provenance --access public --ignore-scripts --loglevel=verbose
+            fi
+          done

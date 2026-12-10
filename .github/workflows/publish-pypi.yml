@@ -1,0 +1,110 @@
+name: publish-pypi
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.32.0)'
+        required: true
+        type: string
+
+concurrency:
+  group: publish-pypi-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    # Skip drafts/prereleases on release events; workflow_dispatch runs explicitly for the requested tag.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/onnxruntime-notelemetry
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: download and verify release wheels
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "invalid release tag: $TAG" >&2; exit 1; }
+          ver="${TAG#v}"
+
+          rm -rf work dist
+          mkdir -p work dist
+          gh release download "$TAG" \
+            --repo "$REPO" \
+            --dir work \
+            --pattern SHA256SUMS.txt \
+            --pattern "onnxruntime_notelemetry-${ver}-*.whl"
+
+          # Verify expected 9 wheels are present, match SHA256SUMS.txt, and carry expected METADATA.
+          expected=()
+          for py_tag in cp311-cp311 cp312-cp312 cp313-cp313; do
+            for plat in manylinux_2_28_x86_64 macosx_14_0_arm64 win_amd64; do
+              whl="onnxruntime_notelemetry-${ver}-${py_tag}-${plat}.whl"
+              [ -f "work/$whl" ] || { echo "missing expected wheel: $whl" >&2; exit 1; }
+              expected+=("$whl")
+            done
+          done
+
+          (
+            cd work
+            printf '%s\n' "${expected[@]}" > expected.txt
+            awk 'NR == FNR { want[$0] = 1; next } { f = $2; sub(/^\*/, "", f); if (f in want) print }' \
+              expected.txt SHA256SUMS.txt > check.sha256
+            [ "$(wc -l < check.sha256)" -eq "${#expected[@]}" ] \
+              || { echo "expected ${#expected[@]} wheel entries in SHA256SUMS.txt" >&2; cat check.sha256 >&2; exit 1; }
+            sha256sum -c check.sha256
+          )
+
+          python3 - work "$ver" "${expected[@]}" <<'PY'
+          import email.parser, pathlib, sys, zipfile
+
+          work = pathlib.Path(sys.argv[1])
+          expected_ver = sys.argv[2]
+          expected_names = sys.argv[3:]
+          actual_names = sorted(p.name for p in work.glob("*.whl"))
+          if actual_names != sorted(expected_names):
+              sys.exit(f"unexpected wheel set: got {actual_names}, expected {sorted(expected_names)}")
+
+          parser = email.parser.Parser()
+          for name in expected_names:
+              whl = work / name
+              with zipfile.ZipFile(whl) as zf:
+                  meta_files = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+                  if len(meta_files) != 1:
+                      sys.exit(f"{name}: expected 1 METADATA file, found {meta_files}")
+                  msg = parser.parsestr(zf.read(meta_files[0]).decode("utf-8"))
+                  if msg.get("Name") != "onnxruntime-notelemetry":
+                      sys.exit(f"{name}: unexpected Name {msg.get('Name')!r}")
+                  if msg.get("Version") != expected_ver:
+                      sys.exit(f"{name}: unexpected Version {msg.get('Version')!r}")
+              print(f"verified {name} (onnxruntime-notelemetry=={expected_ver})")
+          PY
+
+          # Stage ONLY verified wheels in dist/ (gh-action-pypi-publish uploads every file in packages-dir).
+          for whl in "${expected[@]}"; do
+            mv "work/$whl" "dist/$whl"
+          done
+          ls -lh dist/
+
+      - name: publish to pypi via trusted publishing (oidc)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+          attestations: true
